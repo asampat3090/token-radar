@@ -6,3 +6,7 @@ out/
 # never commit wallet material
 *.keypair.json
 id.json
+# the kit and Muse's draft stay local (reference only, not part of the entry)
+token-radar-01-files/
+transcripts*.tar.gz
+wallet.json
