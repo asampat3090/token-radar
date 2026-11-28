@@ -109,8 +109,10 @@ const data = {
   })),
 };
 
-rmSync(out, { recursive: true, force: true });
+// Clear what a previous local run left, never the directory itself: in the
+// grader /output is a mount point on a read-only root and cannot be removed.
 mkdirSync(out, { recursive: true });
+for (const name of readdirSync(out)) rmSync(join(out, name), { recursive: true, force: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ as_of: snapshot.as_of, rows: board })}\n`);
 writeFileSync(join(out, 'data.js'), `window.RADAR=${JSON.stringify(data)};\n`);
 
