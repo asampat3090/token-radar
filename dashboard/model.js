@@ -40,9 +40,10 @@
 
   function clamp(x, lo, hi) { return Math.min(hi, Math.max(lo, x)); }
 
+  function isLive(p) { return p.mcap_usd > 0 && p.tvl_usd > 0; }
+
   /** Learn mcap/TVL from protocols whose token trades: a global base and a multiplier per category. */
-  function calibrate(protocols) {
-    var live = protocols.filter(function (p) { return p.mcap_usd > 0 && p.tvl_usd > 0; });
+  function fitRatios(live) {
     var base = median(live.map(function (p) { return p.mcap_usd / p.tvl_usd; }));
     var byCat = {};
     live.forEach(function (p) {
@@ -61,19 +62,20 @@
 
   function round3(x) { return Math.round(x * 1000) / 1000; }
 
-  // --- Implied value ---
+  // --- Candidate value terms: each must earn its place on held-out tokens ---
   var GROWTH_CLAMP = [-60, 120]; // per cent over seven days
   var GROWTH_WEIGHT = 0.75;
   var MATURITY_CAP_DAYS = 1095;  // three years running without a token
   var UNKNOWN_AGE_DAYS = 365;
   var CHAIN_STEP = 0.015, CHAIN_CAP = 8;
+  var TERMS = ['category', 'chains', 'growth', 'maturity'];
 
   function ageDays(listedAt, asOf) {
     if (!listedAt) return null;
     return Math.max(0, Math.round((Date.parse(asOf) - Date.parse(listedAt)) / 86400000));
   }
 
-  /** Each multiplier with its reason, so the page can show the whole product. */
+  /** Every candidate multiplier, kept or not, so the page can show the whole product. */
   function factors(p, asOf, cal) {
     var age = ageDays(p.listed_at, asOf);
     var g = clamp(p.change_7d === null ? 0 : p.change_7d, GROWTH_CLAMP[0], GROWTH_CLAMP[1]);
@@ -87,12 +89,112 @@
       chains: 1 + CHAIN_STEP * Math.min(chains - 1, CHAIN_CAP),
       age: age,
       growth_pct_used: g,
+      kept: cal.terms || TERMS,
     };
   }
 
-  /** What a token would be worth if the record stayed as it is: TVL x every multiplier. */
+  /** What a token would be worth if the record stayed as it is: TVL x base x the kept terms. */
   function impliedValue(p, f) {
-    return Math.max(1, Math.round(p.tvl_usd * f.base * f.growth * f.maturity * f.category * f.chains));
+    var v = p.tvl_usd * f.base;
+    f.kept.forEach(function (t) { v *= f[t]; });
+    return Math.max(1, Math.round(v));
+  }
+
+  /** Median |ln(predicted / actual mcap)| over `test`, fitting ratios on `train` alone. */
+  function heldOutError(train, test, terms, asOf) {
+    var cal = fitRatios(train);
+    cal.terms = terms;
+    var errs = test.map(function (p) {
+      return Math.abs(Math.log(impliedValue(p, factors(p, asOf, cal)) / p.mcap_usd));
+    });
+    return median(errs);
+  }
+
+  /** Two blind tests: leave-one-out, and a two-fold split (alternate slugs train, the rest test). */
+  function blindTests(live, terms, asOf) {
+    var loo = median(live.map(function (p, i) {
+      var cal = fitRatios(live.filter(function (_, j) { return j !== i; }));
+      cal.terms = terms;
+      return Math.abs(Math.log(impliedValue(p, factors(p, asOf, cal)) / p.mcap_usd));
+    }));
+    var even = live.filter(function (_, i) { return i % 2 === 0; });
+    var odd = live.filter(function (_, i) { return i % 2 === 1; });
+    var split = (heldOutError(even, odd, terms, asOf) + heldOutError(odd, even, terms, asOf)) / 2;
+    return { loo: round3(loo), split: round3(split) };
+  }
+
+  /** Backward elimination: drop a term while removing it lowers the error on both blind tests. */
+  function selectTerms(live, asOf) {
+    var kept = TERMS.slice(), log = [];
+    var current = blindTests(live, kept, asOf);
+    log.push({ step: 'all candidate terms', terms: kept.slice(), loo: current.loo, split: current.split });
+    for (;;) {
+      var best = null;
+      kept.forEach(function (t) {
+        var trial = kept.filter(function (x) { return x !== t; });
+        var r = blindTests(live, trial, asOf);
+        if (r.loo < current.loo && r.split < current.split) {
+          var gain = current.loo - r.loo + current.split - r.split;
+          if (!best || gain > best.gain) best = { term: t, terms: trial, r: r, gain: gain };
+        }
+      });
+      if (!best) break;
+      kept = best.terms;
+      current = best.r;
+      log.push({ step: 'drop ' + best.term, terms: kept.slice(), loo: current.loo, split: current.split });
+    }
+    var baseline = blindTests(live, [], asOf);
+    log.push({ step: 'TVL x base alone, for reference', terms: [], loo: baseline.loo, split: baseline.split });
+    return { terms: kept, log: log };
+  }
+
+  // --- Launch odds: from how often peers of the same age and category record a token ---
+  var AGE_BANDS = [[0, 182, 'under 6 months'], [182, 365, '6-12 months'], [365, 730, '1-2 years'], [730, 1460, '2-4 years'], [1460, Infinity, 'over 4 years']];
+  var ODDS_CLAMP = [0.03, 0.95];
+  var CAT_ODDS_K = 10;
+
+  function bandOf(age) {
+    var a = age === null ? UNKNOWN_AGE_DAYS : age;
+    for (var i = 0; i < AGE_BANDS.length; i++) if (a < AGE_BANDS[i][1]) return i;
+    return AGE_BANDS.length - 1;
+  }
+
+  /**
+   * Share recording a token in each age band. A protocol still token-less at age a launches
+   * eventually with chance (S_final - S_a) / (1 - S_a): the gap its older peers have closed.
+   */
+  function fitOdds(protocols, asOf) {
+    var bands = AGE_BANDS.map(function (b) { return { label: b[2], n: 0, tokens: 0 }; });
+    var cats = {}, tokens = 0;
+    protocols.forEach(function (p) {
+      var b = bands[bandOf(ageDays(p.listed_at, asOf))], has = recordsToken(p), c = p.category || 'Uncategorised';
+      b.n++; if (has) { b.tokens++; tokens++; }
+      cats[c] = cats[c] || { n: 0, tokens: 0 };
+      cats[c].n++; if (has) cats[c].tokens++;
+    });
+    bands.forEach(function (b) { b.share = round3(b.tokens / b.n); });
+    var final = bands[bands.length - 1].share;
+    bands.forEach(function (b) { b.launch = round3(Math.max(0, (final - b.share) / (1 - b.share))); });
+    return { global: round3(tokens / protocols.length), bands: bands, categories: cats };
+  }
+
+  function launchOdds(p, asOf, cal) {
+    var o = cal.odds, band = o.bands[bandOf(ageDays(p.listed_at, asOf))];
+    var c = o.categories[p.category || 'Uncategorised'] || { n: 0, tokens: 0 };
+    var ratio = c.n ? (c.tokens / c.n) / o.global : 1;
+    var catFactor = 1 + (ratio - 1) * c.n / (c.n + CAT_ODDS_K);
+    return { odds: clamp(band.launch * catFactor, ODDS_CLAMP[0], ODDS_CLAMP[1]), band: band, catFactor: catFactor, peers: c };
+  }
+
+  /** Everything learned from the snapshot: ratios, the kept terms and the launch-odds curve. */
+  function calibrate(protocols, asOf) {
+    var live = protocols.filter(isLive).sort(function (a, b) { return a.slug < b.slug ? -1 : 1; });
+    var cal = fitRatios(live);
+    var sel = selectTerms(live, asOf);
+    cal.terms = sel.terms;
+    cal.selection = sel.log;
+    cal.odds = fitOdds(protocols, asOf);
+    return cal;
   }
 
   // --- Farm planner: cost and time come from chain gas, TVL and age ---
@@ -123,7 +225,6 @@
     return '$' + (n >= 10 ? Math.round(n) : n.toFixed(2));
   }
 
-  /** Six steps, each with what to do, what it costs and how long it takes. */
   function gasOn(chain) {
     return GAS_USD.hasOwnProperty(chain) ? GAS_USD[chain] : DEFAULT_GAS_USD;
   }
@@ -135,37 +236,45 @@
     return best;
   }
 
-  function farmPlan(p, f, implied) {
+  /** Six steps, each with what to do, what it costs and how long it takes (mins: hands-on minutes). */
+  function farmPlan(p, f, implied, odds) {
     var chain = cheapestChain(p.chains);
     var gas = gasOn(chain);
     var play = playFor(p.category);
     // ticket sized so a full round trip of gas stays under 1% of it, never below $1,000
     var ticket = Math.max(1000, Math.ceil((gas * (play.txs + 2) * 100) / 250) * 250);
     var holdDays = f.age !== null && f.age < 180 ? 90 : f.age !== null && f.age > 730 ? 30 : 60;
-    var per1k = implied * DEPOSITOR_SHARE * (1000 / p.tvl_usd);
-    var falling = p.change_7d !== null && p.change_7d < -10;
+    var expected = implied * odds;
+    var per1k = expected * DEPOSITOR_SHARE * (1000 / p.tvl_usd);
+    var trend = p.change_7d === null ? '' : p.change_7d < -10 ? ' TVL fell ' + Math.abs(p.change_7d).toFixed(1) + '% this week: start at half size and add only if it stabilises.'
+      : p.change_7d > 10 ? ' TVL rose ' + p.change_7d.toFixed(1) + '% this week: deposits are arriving, so enter now rather than late in the window.' : '';
     var more = p.chains.length > 1 ? ' Of its ' + p.chains.length + ' chains, ' + chain + ' has the cheapest gas, so start there.' : '';
     var weeks = Math.ceil(holdDays / 7);
     var planGas = gas * (2 + play.txs + 2 * weeks + 2);
-    var breakEven = Math.ceil(planGas / (per1k / 1000) / 50) * 50; // ticket where the modelled payoff covers all gas
-    // gas: dollars of network fees the step spends in total, summed into the plan's cost
+    var breakEven = Math.ceil(planGas / (per1k / 1000) / 50) * 50; // ticket where the expected payoff covers all gas
+    var kyc = p.category === 'RWA';
     return [
-      { do: 'Check the protocol still records no token: open its app on ' + chain + ', read the docs for a points or season page, and note the deposit caps.' + more, cost: '$0', time: '20 min', gas: 0 },
-      { do: 'Fund a fresh wallet with ' + usd(ticket) + ' on ' + chain + ' (bridge or withdraw from an exchange), keeping gas for ' + (play.txs + 2) + ' transactions.', cost: '~' + usd(gas * 2) + ' gas', time: '15 min', gas: gas * 2 },
-      { do: play.act + '.', cost: '~' + usd(gas * play.txs) + ' gas', time: p.category === 'RWA' ? '1-3 days (KYC)' : '30 min', gas: gas * play.txs },
-      { do: play.second + '.', cost: '~' + usd(gas * 2) + ' gas a week (' + usd(gas * 2 * weeks) + ' over ' + weeks + ' weeks)', time: '10 min a week', gas: gas * 2 * weeks },
-      { do: 'Hold for ' + holdDays + ' days and log the points or balance weekly.' + (falling ? ' TVL fell ' + Math.abs(p.change_7d).toFixed(1) + '% this week: start at half size and add only if it stabilises.' : ' Exit early if TVL drops 30% from today\'s ' + usd(p.tvl_usd) + '.'), cost: 'capital at risk: ' + usd(ticket), time: holdDays + ' days', gas: 0, capital: ticket, days: holdDays },
-      { do: 'Model check: at an implied ' + usd(implied) + ' launch, a ' + (DEPOSITOR_SHARE * 100) + '% depositor allocation pays about ' + usd(per1k * ticket / 1000) + ' on this ' + usd(ticket) + ' ticket (' + usd(per1k) + ' per $1,000). The plan\'s ' + usd(planGas) + ' of gas breaks even at a ' + usd(breakEven) + ' ticket. Claim on launch, then exit.', cost: '~' + usd(gas * 2) + ' gas to claim + exit', time: '15 min', gas: gas * 2 },
+      { do: 'Check the protocol still records no token: open its app on ' + chain + ', read the docs for a points or season page, and note the deposit caps.' + more, cost: '$0', time: '20 min', gas: 0, mins: 20 },
+      { do: 'Fund a fresh wallet with ' + usd(ticket) + ' on ' + chain + ' (bridge or withdraw from an exchange), keeping gas for ' + (play.txs + 2) + ' transactions.', cost: '~' + usd(gas * 2) + ' gas', time: '15 min', gas: gas * 2, mins: 15 },
+      { do: play.act + '.', cost: '~' + usd(gas * play.txs) + ' gas', time: kyc ? '1-3 days (KYC, ~1 h hands-on)' : '30 min', gas: gas * play.txs, mins: kyc ? 60 : 30 },
+      { do: play.second + '.', cost: '~' + usd(gas * 2) + ' gas a week (' + usd(gas * 2 * weeks) + ' over ' + weeks + ' weeks)', time: '10 min a week', gas: gas * 2 * weeks, mins: 10 * weeks },
+      { do: 'Hold for ' + holdDays + ' days and log the points or balance weekly.' + (trend || ' Exit early if TVL drops 30% from today\'s ' + usd(p.tvl_usd) + '.'), cost: 'capital at risk: ' + usd(ticket), time: holdDays + ' days', gas: 0, mins: 0, capital: ticket, days: holdDays },
+      { do: 'Expected value: an implied ' + usd(implied) + ' launch x ' + Math.round(odds * 100) + '% launch odds = ' + usd(expected) + '. A ' + (DEPOSITOR_SHARE * 100) + '% depositor allocation then pays about ' + usd(per1k * ticket / 1000) + ' on this ticket; the plan\'s ' + usd(planGas) + ' of gas breaks even at ' + usd(breakEven) + '. Claim on launch, then exit.', cost: '~' + usd(gas * 2) + ' gas to claim + exit', time: '15 min', gas: gas * 2, mins: 15 },
     ];
   }
 
-  /** One line a reader can budget with: total gas, capital tied up, days, and the modelled payoff. */
-  function planTotals(steps, implied, tvl) {
-    var gas = 0, capital = 0, days = 0;
-    steps.forEach(function (s) { gas += s.gas || 0; capital = Math.max(capital, s.capital || 0); days = Math.max(days, s.days || 0); });
-    var payoff = implied * DEPOSITOR_SHARE * capital / tvl;
-    var breakEven = gas / (implied * DEPOSITOR_SHARE / tvl);
-    return { gas: gas, capital: capital, days: days, payoff: payoff, net: payoff - gas, breakEven: breakEven };
+  // Verdict bars on the annualised expected airdrop yield, earned on top of the deposit's own yield.
+  var FARM_APY = 0.05, MARGINAL_APY = 0.02;
+
+  /** The budget line and the verdict: expected payoff net of gas, as a yield and per hands-on hour. */
+  function planTotals(steps, implied, tvl, odds) {
+    var gas = 0, capital = 0, days = 0, mins = 0;
+    steps.forEach(function (s) { gas += s.gas || 0; mins += s.mins || 0; capital = Math.max(capital, s.capital || 0); days = Math.max(days, s.days || 0); });
+    var perDollar = implied * odds * DEPOSITOR_SHARE / tvl;
+    var payoff = perDollar * capital, net = payoff - gas, hours = mins / 60;
+    var apy = (net / capital) * (365 / days);
+    var verdict = net <= 0 ? 'Skip' : apy >= FARM_APY ? 'Farm' : apy >= MARGINAL_APY ? 'Marginal' : 'Skip';
+    return { gas: gas, capital: capital, days: days, hours: hours, payoff: payoff, net: net, perHour: net / hours, apy: apy, breakEven: gas / perDollar, verdict: verdict };
   }
 
   function stepText(s) {
@@ -174,7 +283,7 @@
 
   /** The whole radar: ranked pre-token rows, the live comparables and what was set aside. */
   function buildRadar(snapshot) {
-    var cal = calibrate(snapshot.protocols);
+    var cal = calibrate(snapshot.protocols, snapshot.as_of);
     var watch = {};
     snapshot.watchlist.forEach(function (s) { watch[s] = true; });
     var rows = [], excluded = {};
@@ -184,19 +293,21 @@
       if (why !== null) { excluded[why] = (excluded[why] || 0) + 1; return; }
       var f = factors(p, snapshot.as_of, cal);
       var implied = impliedValue(p, f);
-      rows.push({ p: p, f: f, implied: implied, watch: !!watch[p.slug] });
+      var lo = launchOdds(p, snapshot.as_of, cal);
+      var steps = farmPlan(p, f, implied, lo.odds);
+      rows.push({ p: p, f: f, implied: implied, odds: lo.odds, steps: steps, totals: planTotals(steps, implied, p.tvl_usd, lo.odds), watch: !!watch[p.slug] });
     });
     rows.sort(function (a, b) {
       return b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1);
     });
     var live = snapshot.protocols
-      .filter(function (p) { return p.mcap_usd > 0 && p.tvl_usd > 0; })
+      .filter(isLive)
       .sort(function (a, b) { return b.mcap_usd - a.mcap_usd || (a.slug < b.slug ? -1 : 1); });
     return { calibration: cal, rows: rows, live: live, excluded: excluded };
   }
 
   var api = {
-    exclusion: exclusion, calibrate: calibrate, ageDays: ageDays, factors: factors,
+    exclusion: exclusion, calibrate: calibrate, ageDays: ageDays, factors: factors, launchOdds: launchOdds, TERMS: TERMS,
     impliedValue: impliedValue, farmPlan: farmPlan, planTotals: planTotals, stepText: stepText, buildRadar: buildRadar, usd: usd,
     DEPOSITOR_SHARE: DEPOSITOR_SHARE,
   };

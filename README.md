@@ -11,22 +11,29 @@ A token launch radar: it finds the DeFi protocols whose DefiLlama record shows n
 ## The value model
 
 ```
-implied = TVL × base × growth × maturity × category × chains
+implied  = TVL × base × category × growth × maturity     (terms kept by two blind tests)
+expected = implied × launch odds
 ```
 
-| Factor | Rule | Source |
+| Term | Rule | Source |
 |---|---|---|
 | base | median mcap/TVL of the snapshot's protocols whose token trades (0.214) | learned |
+| category | 1 + (category median / base − 1) × n/(n+5), clamped 0.70–1.50; fewer than 3 trading comps → 1.00 | learned |
 | growth | 1 + clamp(7-day TVL %, −60, +120) / 100 × 0.75 | `change_7d` |
 | maturity | 0.60 + min(days tracked with no token, 1095) / 1095 × 0.40; unknown = 365 | `listed_at` |
-| category | 1 + (category median / base − 1) × n/(n+5), clamped 0.70–1.50; fewer than 3 trading comps → 1.00 | learned |
-| chains | 1 + 0.015 × min(chains − 1, 8) | `chains` |
+| ~~chains~~ | 1 + 0.015 × min(chains − 1, 8): **dropped**, see below | `chains` |
+
+**Which terms are kept is decided by the data.** Each candidate term is tested on the 128 tokens that already trade, in two blind tests: leave-one-out, and a two-fold split. Backward elimination drops a term while removing it lowers the median |ln(predicted / actual mcap)| on both tests. On this snapshot that drops `chains` and keeps the rest (leave-one-out 1.557 against 1.623 for TVL × base alone).
+
+**Launch odds.** The share of protocols recording a token rises with age: 26% under 6 months, 80% beyond 4 years. A protocol still without a token at age *a* launches eventually with probability (S_final − S_a) / (1 − S_a), the gap its older peers have closed. That is then adjusted by how often its category's peers record a token, shrunk by n/(n+10). Odds fall with age, from 73% to a 3% floor.
 
 Every input is a snapshot field. No protocol name is special-cased. Protocols whose token already trades are never ranked: they are only the calibration set, shown on their own tab.
 
 **Eligibility.** The board covers all 40 watchlist protocols plus every protocol below the $50M floor that passes the watchlist's own rule: it records no token; it is not a CEX, Bridge, Canonical Bridge, Liquid Staking, Liquid Restaking or Restaked BTC protocol; and its name has no version suffix, no "wrapped/staked/staking", and no exchange prefix. That gives 178 rows. Protocols above the floor that the house left off the watchlist are set aside, because their parent token already trades.
 
-**Farm plans.** Six steps per protocol, built from its category (what to do), its cheapest listed chain (gas per transaction, which also sizes the ticket), its TVL (the exit trigger) and its age (the holding period). The last step works out what $1,000 held would earn at the implied value, assuming 7.5% of supply goes to depositors.
+**Farm plans and verdicts.** Six steps per protocol, each with a cost and a time, built from its category (what to do), its cheapest listed chain (gas per transaction, which also sizes the ticket), its TVL and 7-day trend (sizing and the exit trigger) and its age (the holding period). The expected airdrop is the expected value × a 7.5% depositor allocation × the ticket's share of TVL. Net of gas and annualised over the holding period, that sets the verdict: **Farm** at 5% a year or more, **Marginal** from 2%, **Skip** below that. Value ranks the board and the verdict says what to do: the #1 protocol by value is a Skip, because its category rarely issues tokens.
+
+**Integrity strip.** The page re-checks its own claims in the browser: ranks, ordering, watchlist coverage, every implied value and launch odds recomputed from raw fields, and every plan costed and timed.
 
 ## Layout
 

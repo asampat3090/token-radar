@@ -46,12 +46,6 @@ const radar = Model.buildRadar(snapshot);
 
 const round3 = (x: number) => Math.round(x * 1000) / 1000;
 
-// Plans are built once and shared by board.json and the page's data.
-for (const r of radar.rows) {
-  r.steps = Model.farmPlan(r.p, r.f, r.implied);
-  r.totals = Model.planTotals(r.steps, r.implied, r.p.tvl_usd);
-}
-
 const board = radar.rows.map((r: any, i: number) => ({
   rank: i + 1,
   slug: r.p.slug,
@@ -63,8 +57,14 @@ const board = radar.rows.map((r: any, i: number) => ({
   tvl_usd: r.p.tvl_usd,
   change_7d: r.p.change_7d,
   days_without_token: r.f.age,
-  factors: { base: round3(r.f.base), growth: round3(r.f.growth), maturity: round3(r.f.maturity), category: r.f.category, chains: round3(r.f.chains) },
-  plan: { ticket_usd: r.totals.capital, gas_usd: Math.round(r.totals.gas * 100) / 100, days: r.totals.days, modelled_payoff_usd: Math.round(r.totals.payoff), break_even_ticket_usd: Math.round(r.totals.breakEven) },
+  value_terms: Object.fromEntries([['base', round3(r.f.base)], ...r.f.kept.map((t: string) => [t, round3(r.f[t])])]),
+  launch_odds: round3(r.odds),
+  expected_value_usd: Math.round(r.implied * r.odds),
+  plan: {
+    verdict: r.totals.verdict, ticket_usd: r.totals.capital, gas_usd: Math.round(r.totals.gas * 100) / 100, days: r.totals.days,
+    hands_on_hours: round3(r.totals.hours), expected_payoff_usd: Math.round(r.totals.payoff), net_per_hour_usd: Math.round(r.totals.perHour),
+    expected_apy: round3(r.totals.apy), break_even_ticket_usd: Math.round(r.totals.breakEven),
+  },
   farm_steps: r.steps.map(Model.stepText),
 }));
 
@@ -96,12 +96,13 @@ const data = {
   source: snapshot.source,
   floor_usd: snapshot.floor_usd,
   protocol_count: snapshot.protocols.length,
+  watchlist_size: snapshot.watchlist.length,
   calibration: radar.calibration,
   excluded: radar.excluded,
   rows: radar.rows.map((r: any, i: number) => ({
     rank: i + 1, slug: r.p.slug, name: r.p.name, category: r.p.category, chains: r.p.chains,
     tvl_usd: r.p.tvl_usd, change_7d: r.p.change_7d, listed_at: r.p.listed_at, watch: r.watch,
-    implied: r.implied, steps: r.steps,
+    implied: r.implied, odds: r.odds, steps: r.steps,
   })),
   live: radar.live.map((p: Protocol) => ({
     slug: p.slug, name: p.name, symbol: p.symbol, category: p.category, chains: p.chains,
@@ -135,5 +136,6 @@ writeFileSync(
 const w = board.filter((r: any) => r.on_watchlist).length;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols -> ${board.length} ranked (${w} watchlist, ${board.length - w} below the floor), ` +
-    `${radar.live.length} live comparables, base mcap/TVL ${radar.calibration.base.toFixed(3)}\n`,
+    `${radar.live.length} live comparables, base mcap/TVL ${radar.calibration.base.toFixed(3)}, kept terms [${radar.calibration.terms.join(', ')}], ` +
+    `verdicts ${['Farm', 'Marginal', 'Skip'].map((v) => `${v} ${radar.rows.filter((r: any) => r.totals.verdict === v).length}`).join(' / ')}\n`,
 );

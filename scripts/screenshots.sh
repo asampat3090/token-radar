@@ -13,5 +13,5 @@ shot() { # name hash
 }
 
 shot 1-board.png ''
-shot 2-detail.png '#p=gauntlet'
-shot 3-filtered.png '#list=early&trend=up&sort=implied&dir=desc'
+shot 2-detail.png '#p=plume-vaults'
+shot 3-filtered.png '#verdict=Farm&sort=apy&dir=desc'

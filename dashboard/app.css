@@ -53,6 +53,13 @@ main { padding: 16px 28px 40px; }
 .chip { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; letter-spacing: .3px; }
 .chip.watch { background: var(--watch-dim); color: var(--watch); }
 .chip.early { background: var(--amber-dim); color: var(--amber); }
+.chip.v-farm { background: rgba(76, 195, 138, .16); color: var(--up); }
+.chip.v-marginal { background: rgba(141, 151, 168, .16); color: var(--muted); }
+.chip.v-skip { background: rgba(239, 111, 108, .14); color: var(--down); }
+.integrity { display: flex; flex-wrap: wrap; gap: 6px 18px; font: 12px var(--mono); color: var(--muted); margin: -2px 0 12px; }
+.integrity .ok { color: var(--up); } .integrity .bad { color: var(--down); }
+.grid.mini { width: auto; min-width: 560px; margin: 6px 0 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); }
+.grid.mini th { cursor: default; }
 .bar { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
 .bar .track { width: 110px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; display: flex; }
 .bar .track i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, rgba(242, 181, 68, .4), var(--amber)); }
