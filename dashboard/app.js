@@ -109,6 +109,25 @@
     }).join('');
   }
 
+  // --- Picks: four questions the board answers first, each derived by a rule shown on the card ---
+  function best(rows, key) { return rows.slice().sort(function (a, b) { return b[key] - a[key] || a.rank - b.rank; })[0]; }
+  function picks() {
+    var farms = D.rows.filter(function (r) { return r.verdict === 'Farm'; });
+    var cards = [
+      ['Largest implied value', D.rows[0], usd(D.rows[0].implied), 'rank 1 by TVL \u00d7 learned multiple'],
+      ['Most likely to launch', best(D.rows.filter(function (r) { return r.watch; }), 'odds'), Math.round(best(D.rows.filter(function (r) { return r.watch; }), 'odds').odds * 100) + '% odds', 'watchlist, highest launch odds by age band'],
+      ['Best farm yield', farms.length ? best(farms, 'apy') : null, null, 'expected airdrop yield after gas'],
+      ['Best watchlist farm', best(farms.filter(function (r) { return r.watch; }), 'apy') || null, null, 'same rule, watchlist only'],
+    ];
+    $('#picks').innerHTML = cards.filter(function (c) { return c[1]; }).map(function (c) {
+      var r = c[1], big = c[2] || (c[0].indexOf('yield') >= 0 || c[0].indexOf('farm') >= 0 ? (r.apy * 100).toFixed(1) + '%/yr' : usd(r.ev));
+      return '<button type="button" class="pick" data-slug="' + esc(r.slug) + '"><small>' + c[0] + '</small><b>' + esc(r.name) + '</b>' +
+        '<span class="big">' + big + '</span>' + verdictChip(r.verdict) +
+        '<span class="sub">' + usd(r.t.capital) + ' in \u00b7 ' + r.t.days + ' d \u00b7 ' + r.t.hours.toFixed(1) + ' h \u2192 ' + usd(r.t.payoff) + '</span>' +
+        '<span class="rule">' + c[3] + '</span></button>';
+    }).join('');
+  }
+
   // --- Board ---
   var COLS = [
     ['rank', '#', 'num'], ['name', 'Protocol', ''], ['implied', 'Implied value', 'num'], ['tvl_usd', 'TVL', 'num'],
@@ -246,6 +265,7 @@
     document.querySelectorAll('.tabs button').forEach(function (b) { b.setAttribute('aria-selected', String(b.dataset.tab === S.tab)); });
     ['board', 'live', 'model'].forEach(function (t) { $('#tab-' + t).hidden = t !== S.tab; });
     board();
+    picks();
     integrity();
     detail();
     writeHash();
@@ -263,6 +283,10 @@
     }
     var tr = e.target.closest('tr[data-slug]');
     if (tr) { S.p = tr.dataset.slug; render(); }
+  });
+  $('#picks').addEventListener('click', function (e) {
+    var b = e.target.closest('.pick');
+    if (b) { S.p = b.dataset.slug; render(); }
   });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && S.p) { S.p = ''; render(); } });
 
